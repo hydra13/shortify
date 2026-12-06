@@ -12,8 +12,12 @@
 *.out
 
 # Binaries
+/shortener
 cmd/shortener/main
 cmd/shortener/shortener
+
+# Downloaded Practicum test tools
+/.tools/
 
 # Dependency directories (remove the comment below to include it)
 vendor/
@@ -27,3 +31,7 @@ vendor/
 
 storage.json
 .db/
+
+# Local configuration and profiling data
+/.env
+/profiles/*.pprof
