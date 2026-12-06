@@ -1,204 +1,79 @@
-# shortify
+# Shortify
 
-Сервис сокращения URL в рамках обучения Yandex Practicum.
+Shortify is a Go URL shortener with a chi HTTP API and a gRPC service. Submit a URL through either interface to get a link with an eight-character ID. Both interfaces share the same storage, so opening a link created over gRPC redirects your browser to the original URL.
 
-## Начало работы
+The project includes a heap profiling case study of gzip responses from `POST /api/shorten`. After the middleware switched from Go's `compress/gzip` to `github.com/klauspost/compress/gzip`, pprof attributed fewer live heap bytes to the standard library's DEFLATE writer and showed allocations in the replacement encoder. The comparison covers one pair of heap captures. [Read the pprof case study](docs/performance.md)
 
-1. Склонируйте репозиторий в любую подходящую директорию на вашем компьютере.
-2. В корне репозитория выполните команду `go mod init <name>` (где `<name>` — адрес вашего репозитория на GitHub без префикса `https://`) для создания модуля.
+## Run locally
 
-## Обновление шаблона
+You need Go 1.24.0 or later, curl and two terminals. Run the commands from the repository root. Go fetches dependencies from `go.mod` on the first build. The service reads the process environment directly and requires no `.env` file.
 
-Чтобы иметь возможность получать обновления автотестов и других частей шаблона, выполните команду:
+1. In a fresh shell, start Shortify with both listeners on loopback. Clearing the storage settings selects memory mode. Links last until you stop the process.
 
-```
-git remote add -m v2 template https://github.com/Yandex-Practicum/go-musthave-shortener-tpl.git
-```
+   ```sh
+   unset CONFIG DATABASE_DSN FILE_STORAGE_PATH
+   go run ./cmd/shortener -a 127.0.0.1:18080 -g 127.0.0.1:19090 -b http://127.0.0.1:18080
+   ```
 
-Для обновления кода автотестов выполните команду:
+2. In the second terminal, create a link and save the URL from the response body. A successful creation returns `201 Created`.
 
-```
-git fetch template && git checkout template/v2 .github
-```
+   ```sh
+   short_url=$(curl -fsS -H 'Content-Type: text/plain' \
+     --data-binary 'https://example.org/guide' http://127.0.0.1:18080/)
+   printf '%s\n' "$short_url"
+   ```
 
-Затем добавьте полученные изменения в свой репозиторий.
+3. Request that link and print the status and redirect target. This sends a GET to Shortify and stops at the redirect.
 
-## Запуск автотестов
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code} %{redirect_url}\n' "$short_url"
+   ```
 
-Для успешного запуска автотестов называйте ветки `iter<number>`, где `<number>` — порядковый номер инкремента. Например, в ветке с названием `iter4` запустятся автотесты для инкрементов с первого по четвёртый.
+   The command should print `307 https://example.org/guide`.
 
-При мёрже ветки с инкрементом в основную ветку `main` будут запускаться все автотесты.
+4. Run the Go tests. They run independently of the server and PostgreSQL. Use Ctrl-C in the first terminal to stop the service.
 
-Подробнее про локальный и автоматический запуск читайте в [README автотестов](https://github.com/Yandex-Practicum/go-autotests).
+   ```sh
+   go test ./...
+   ```
 
-## Структура проекта
+## HTTP and gRPC
 
-Приведённая в этом репозитории структура проекта является рекомендуемой, но не обязательной.
+| HTTP route | Request and response |
+| --- | --- |
+| `POST /` | Send the original URL as plain text. The body of the `201` response is the short URL. |
+| `POST /api/shorten` | Send `{"url":"https://example.org/guide"}` as JSON. The `201` response has the short URL in `result`. |
+| `POST /api/shorten/batch` | Send an array of objects with `correlation_id` and `original_url`. Match each returned `short_url` by its `correlation_id`. |
+| `GET /{id}` | Returns `307 Temporary Redirect` with the original URL in `Location`. A soft-deleted PostgreSQL link returns `410 Gone`. |
+| `GET /api/user/urls` | Lists the cookie owner's short and original URLs. An empty list returns `204 No Content`. |
+| `DELETE /api/user/urls` | Accepts a JSON array of short IDs for the cookie owner. `202 Accepted` queues deletion. See the storage limitations below. |
+| `GET /api/internal/stats` | Returns URL and user counts. Requires a configured trusted subnet and an `X-Real-IP` header within it. |
+| `GET /ping` | Pings PostgreSQL in every storage mode. It can return `500` while shortening and redirects work in memory. |
 
-Это лишь пример организации кода, который поможет вам в реализации сервиса.
+HTTP assigns users a signed cookie named `t`. To list your links with curl, save the cookie when creating a link (`-c cookies.txt`) and send it when listing (`-b cookies.txt`). The signing key is hard-coded, so the cookie is suitable only for demonstration use.
 
-При необходимости можно вносить изменения в структуру проекта, использовать любые библиотеки и предпочитаемые структурные паттерны организации кода приложения, например:
-- **DDD** (Domain-Driven Design)
-- **Clean Architecture**
-- **Hexagonal Architecture**
-- **Layered Architecture**
+The gRPC service exposes `ShortenURL`, `ExpandURL` and `ListUserURLs`. Pass the eight-character ID to `ExpandURL` to get the original URL in the response. For `ListUserURLs`, send the cookie's token value in the `authorization` metadata field. The checked-in [protobuf contract](api/shortener.proto) defines the request and response types.
 
-## Запросы для тестирования
+## Storage and configuration
 
-### Запрос создания сокращённого URL
+| Backend | How to select it | Behavior |
+| --- | --- | --- |
+| Memory | Default with no storage settings | A mutex-protected map holds links for the lifetime of the process. |
+| JSON file | `-f ./storage.json` or `FILE_STORAGE_PATH` | Rewrites the link snapshot on save. Links survive restarts, but the snapshot omits user IDs, so ownership is lost on reload. |
+| PostgreSQL | `-d <dsn>` or `DATABASE_DSN` | Requires an existing database. On startup, Goose applies the SQL files in `migrations/` through pgx. Run from the repository root. A repeated original URL on either single-link HTTP creation route returns `409` with the existing short URL. |
 
-```sh
-curl -v -X POST http://localhost:8080/ \
-    -H "Content-Type: text/plain" \
-    -d "https://ya.ru"
-```
+PostgreSQL takes precedence when both storage modes are requested. Leave unused storage variables **unset**. Even an empty environment value selects that backend. The deletion worker runs every ten seconds. In memory and file mode, deleting an owned link can deadlock the repository. Use PostgreSQL to exercise asynchronous deletion.
 
-```sh
-curl -v -X POST http://localhost:8080/api/shorten \
-    -H "Content-Type: application/json" \
-    -d '{"url":"https://ya.ru"}'
-```
+The service starts with defaults, reads the JSON file named by `CONFIG` if supplied, applies flags, then applies environment variables. Select a persistent backend explicitly with its flag or environment variable. A path or DSN in JSON alone leaves the default memory mode active.
 
-### Запрос переадресации на оригинальный URL
-```sh
-curl -v http://localhost:8080/{xxx}
-```
+| Setting | Flag | Environment | Default or effect |
+| --- | --- | --- | --- |
+| HTTP listen address | `-a` | `SERVER_ADDRESS` | `:8080` |
+| gRPC listen address | `-g` | `GRPC_SERVER_ADDRESS` | `:9090` |
+| Base URL for returned links | `-b` | `BASE_URL` | `http://localhost:8080`. Set this to the HTTP address clients can reach. |
+| TLS for both listeners | `-s`, `-cert-file`, `-key-file` | `ENABLE_HTTPS`, `CERT_FILE`, `KEY_FILE` | Off by default. Enable TLS and supply both files, then use an HTTPS base URL. |
+| Stats access | `-t` | `TRUSTED_SUBNET` | Disabled by default. The check relies on a proxy supplying a trustworthy `X-Real-IP`. |
+| Audit events | `-audit-file`, `-audit-url` | `AUDIT_FILE`, `AUDIT_URL` | Shorten and follow events can go to either or both destinations. The file holds the latest event. The HTTP receiver gets a JSON POST. |
+| Profiler | `-profiler` | `PROFILER=true` | Off by default. Serves pprof at `http://127.0.0.1:6060/debug/pprof/`. |
 
-## DB
-
-Для развертывания PostgreSQL используется:
-```bash
-docker run -d \
-  --name local-postgres \
-  -p 5432:5432 \
-  -e POSTGRES_PASSWORD=postgres \
-  -e PGDATA=/var/lib/postgresql/data/pgdata \
-  -v ./.db:/var/lib/postgresql/data \
-  postgres:15-alpine
-```
-
-
-## Профилирование
-Для запуска сервиса с pprof можно использовать флаг `-profiler` или `PROFILER_ENABLED=true`
-Снятые профили в `profiles`
-
-Использование hey:
-```
-hey -n 100000 -c 50 \
-    -H "Content-Type: application/json" \
-    -m POST \
-    -d '{"url":"https://www.ya.ru"}' \
-    http://localhost:8080/api/shorten
-```
-
-Вывод после перехода на использование другой библиотеки gzip:
-```
-$ go tool pprof -top -diff_base=profiles/base.pprof profiles/result.pprof                                                                                                                               [18:26:08]
-File: main
-Type: inuse_space
-Time: 2026-01-27 18:27:12 MSK
-Duration: 60.01s, Total samples = 283.25MB 
-Showing nodes accounting for -98.56MB, 34.80% of 283.25MB total
-Dropped 2 nodes (cum <= 1.42MB)
-      flat  flat%   sum%        cum   cum%
- -178.05MB 62.86% 62.86%  -217.48MB 76.78%  compress/flate.NewWriter (inline)
-   50.81MB 17.94% 44.92%    50.81MB 17.94%  github.com/klauspost/compress/flate.newFastEnc (inline)
-  -38.43MB 13.57% 58.49%   -38.43MB 13.57%  compress/flate.(*compressor).initDeflate (inline)
-   36.98MB 13.06% 45.43%    36.98MB 13.06%  github.com/klauspost/compress/flate.(*fastGen).Reset
-   35.84MB 12.65% 32.78%    94.09MB 33.22%  github.com/klauspost/compress/flate.NewWriter (inline)
-    7.45MB  2.63% 30.15%    58.25MB 20.57%  github.com/klauspost/compress/flate.(*compressor).init
-   -4.50MB  1.59% 31.74%    -4.50MB  1.59%  encoding/base64.(*Encoding).EncodeToString
-   -3.01MB  1.06% 32.80%    -3.01MB  1.06%  compress/flate.(*huffmanEncoder).generate
-   -2.64MB  0.93% 33.73%    -2.64MB  0.93%  github.com/hydra13/shortify/internal/repositories/inmemory_db.(*InMemoryDB).Add
-    2.50MB  0.88% 32.85%     2.50MB  0.88%  encoding/json.(*decodeState).literalStore
-   -1.50MB  0.53% 33.38%    -1.50MB  0.53%  github.com/google/uuid.UUID.String (inline)
-   -0.50MB  0.18% 33.56%    -0.50MB  0.18%  bufio.NewReaderSize (inline)
-   -0.50MB  0.18% 33.74%    -0.50MB  0.18%  runtime.allocm
-   -0.50MB  0.18% 33.91%       -1MB  0.35%  compress/flate.newHuffmanBitWriter (inline)
-    0.50MB  0.18% 33.74%     0.50MB  0.18%  runtime.malg
-   -0.50MB  0.18% 33.91%    -0.50MB  0.18%  net/textproto.MIMEHeader.Add (inline)
-   -0.50MB  0.18% 34.09%    -0.50MB  0.18%  encoding/json.NewDecoder (inline)
-   -0.50MB  0.18% 34.27%       -1MB  0.35%  net/http.(*conn).readRequest
-   -0.50MB  0.18% 34.44%    -0.50MB  0.18%  compress/flate.newHuffmanEncoder (inline)
-   -0.50MB  0.18% 34.62%    -0.50MB  0.18%  net/url.parse
-   -0.50MB  0.18% 34.80%    -0.50MB  0.18%  net/textproto.readMIMEHeader
-         0     0% 34.80%    -0.50MB  0.18%  bufio.NewReader (inline)
-         0     0% 34.80%    -3.01MB  1.06%  compress/flate.(*Writer).Close (inline)
-         0     0% 34.80%    -3.01MB  1.06%  compress/flate.(*compressor).close
-         0     0% 34.80%    -3.01MB  1.06%  compress/flate.(*compressor).deflate
-         0     0% 34.80%   -39.43MB 13.92%  compress/flate.(*compressor).init
-         0     0% 34.80%    -3.01MB  1.06%  compress/flate.(*compressor).writeBlock
-         0     0% 34.80%       -1MB  0.35%  compress/flate.(*huffmanBitWriter).indexTokens
-         0     0% 34.80%    -3.01MB  1.06%  compress/flate.(*huffmanBitWriter).writeBlock
-         0     0% 34.80%    -3.01MB  1.06%  compress/gzip.(*Writer).Close
-         0     0% 34.80%  -217.48MB 76.78%  compress/gzip.(*Writer).Write
-         0     0% 34.80%     2.50MB  0.88%  encoding/json.(*Decoder).Decode
-         0     0% 34.80%  -123.39MB 43.56%  encoding/json.(*Encoder).Encode
-         0     0% 34.80%     2.50MB  0.88%  encoding/json.(*decodeState).object
-         0     0% 34.80%     2.50MB  0.88%  encoding/json.(*decodeState).unmarshal
-         0     0% 34.80%     2.50MB  0.88%  encoding/json.(*decodeState).value
-         0     0% 34.80%   -96.55MB 34.09%  github.com/go-chi/chi/v5.(*ChainHandler).ServeHTTP
-         0     0% 34.80%  -128.03MB 45.20%  github.com/go-chi/chi/v5.(*Mux).Mount.func1
-         0     0% 34.80%   -96.55MB 34.09%  github.com/go-chi/chi/v5.(*Mux).ServeHTTP
-         0     0% 34.80%   -96.55MB 34.09%  github.com/go-chi/chi/v5.(*Mux).routeHTTP
-         0     0% 34.80%  -128.03MB 45.20%  github.com/hydra13/shortify/internal/handlers/get_short_url_by_json_handler.(*Handler).Handle
-         0     0% 34.80%    33.98MB 12.00%  github.com/hydra13/shortify/internal/middlewares/compresser.(*compressWriter).Close
-         0     0% 34.80%  -123.39MB 43.56%  github.com/hydra13/shortify/internal/middlewares/compresser.(*compressWriter).Write
-         0     0% 34.80%   -96.55MB 34.09%  github.com/hydra13/shortify/internal/middlewares/compresser.CompresserMiddleware.func1
-         0     0% 34.80%  -123.39MB 43.56%  github.com/hydra13/shortify/internal/middlewares/logger.(*loggingResponseWriter).Write
-         0     0% 34.80%    -1.50MB  0.53%  github.com/hydra13/shortify/internal/services/auth.(*AuthService).GetOrCreateUser
-         0     0% 34.80%    -0.50MB  0.18%  github.com/hydra13/shortify/internal/services/auth.(*AuthService).SetAuthCookie
-         0     0% 34.80%    -1.50MB  0.53%  github.com/hydra13/shortify/internal/services/auth.(*AuthService).generateUserID
-         0     0% 34.80%    -4.50MB  1.59%  github.com/hydra13/shortify/internal/services/short_id_generator.Generator.GenerateShortID
-         0     0% 34.80%    -7.14MB  2.52%  github.com/hydra13/shortify/internal/services/shorter.Shorter.Create
-         0     0% 34.80%    -2.64MB  0.93%  github.com/hydra13/shortify/internal/services/urls_keeper.(*UrlsKeeper).Save
-         0     0% 34.80%    36.98MB 13.06%  github.com/klauspost/compress/flate.(*Writer).Close (inline)
-         0     0% 34.80%    36.98MB 13.06%  github.com/klauspost/compress/flate.(*compressor).close
-         0     0% 34.80%    36.98MB 13.06%  github.com/klauspost/compress/flate.(*compressor).storeFast
-         0     0% 34.80%    36.98MB 13.06%  github.com/klauspost/compress/gzip.(*Writer).Close
-         0     0% 34.80%    94.09MB 33.22%  github.com/klauspost/compress/gzip.(*Writer).Write
-         0     0% 34.80%  -130.53MB 46.08%  main.main.func2.NewAuthMiddleware.3.1
-         0     0% 34.80%  -130.53MB 46.08%  main.main.func2.NewLoggerMiddleware.2.1
-         0     0% 34.80%   -98.56MB 34.80%  net/http.(*conn).serve
-         0     0% 34.80%   -96.55MB 34.09%  net/http.HandlerFunc.ServeHTTP
-         0     0% 34.80%    -0.50MB  0.18%  net/http.Header.Add (inline)
-         0     0% 34.80%    -0.50MB  0.18%  net/http.SetCookie
-         0     0% 34.80%    -0.50MB  0.18%  net/http.newBufioReader
-         0     0% 34.80%       -1MB  0.35%  net/http.readRequest
-         0     0% 34.80%   -96.55MB 34.09%  net/http.serverHandler.ServeHTTP
-         0     0% 34.80%    -0.50MB  0.18%  net/textproto.(*Reader).ReadMIMEHeader (inline)
-         0     0% 34.80%    -0.50MB  0.18%  net/url.ParseRequestURI
-         0     0% 34.80%    -0.50MB  0.18%  runtime.mstart
-         0     0% 34.80%    -0.50MB  0.18%  runtime.mstart0
-         0     0% 34.80%    -0.50MB  0.18%  runtime.mstart1
-         0     0% 34.80%    -0.50MB  0.18%  runtime.newm
-         0     0% 34.80%     0.50MB  0.18%  runtime.newproc.func1
-         0     0% 34.80%     0.50MB  0.18%  runtime.newproc1
-         0     0% 34.80%    -0.50MB  0.18%  runtime.resetspinning
-         0     0% 34.80%    -0.50MB  0.18%  runtime.schedule
-         0     0% 34.80%    -0.50MB  0.18%  runtime.startm
-         0     0% 34.80%     0.50MB  0.18%  runtime.systemstack
-         0     0% 34.80%    -0.50MB  0.18%  runtime.wakep
-```
-
-## Форматирование
-Установка goimports:
-```
-go install golang.org/x/tools/cmd/goimports@latest
-```
-Использование:
-```
-goimports -local "github.com/hydra13/shortify" -w main.go
-```
-
-## Документация
-Установка godoc:
-```
-go install -v golang.org/x/tools/cmd/godoc@latest
-```
-Запуск:
-```
-godoc -http=:8080
-```
-После выполнения этой команды в корне проекта, документация будет доступна по адресу:
-http://localhost:8080/pkg/github.com/hydra13/shortify/?m=all
+[Server setup and routes](cmd/shortener/main.go) · [Configuration parser](internal/config/config.go) · [Storage implementations](internal/repositories) · [Course workflow notes](docs/practicum-notes.md)

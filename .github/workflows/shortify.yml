@@ -1,0 +1,35 @@
+name: Shortify
+run-name: Shortify · ${{ github.event_name }} · ${{ github.sha }}
+
+on:
+  pull_request:
+    branches: [v2]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [v2]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Тесты Go
+            command: go test ./...
+          - name: Go vet
+            command: go vet ./...
+          - name: Линт Shortify
+            command: go run ./cmd/linter ./...
+          - name: Сборка сервера
+            command: go build ./cmd/shortener
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - run: ${{ matrix.command }}
